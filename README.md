@@ -390,11 +390,7 @@ Once the backend is running, visit:
 
 ---
 
-## 🎨 Screenshots
 
-*Note: Add screenshots of your application here*
-
----
 
 ## 🤝 Contributing
 
@@ -408,19 +404,10 @@ This project was developed as part of a startup internship. For inquiries or col
 
 ---
 
-## 📄 License
-
-This project is proprietary and was developed for [Startup Name]. All rights reserved.
-
----
-
 ## 👨‍💻 Author
 
-**[Your Name]**
+**Ahnaf**
 - Role: Software Engineering Intern
-- LinkedIn: https://www.linkedin.com/in/mdahnafali/
-- GitHub: https://github.com/meahnaf
-
 ---
 
 ## 🙏 Acknowledgments
@@ -435,6 +422,5 @@ This project is proprietary and was developed for [Startup Name]. All rights res
 
 **⭐ Star this repository if you find it helpful!**
 
-Made with ❤️ during my internship journey
 
 </div>
