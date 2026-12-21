@@ -1,65 +1,104 @@
-import React, { useState, useEffect } from "react";
-import { ConfigProvider, theme } from "antd";
-import { Route, Routes,Navigate } from "react-router-dom";
+import { lazy, Suspense, useEffect, useState } from "react";
+import { Alert, Button, ConfigProvider, Segmented, Select, Spin, theme } from "antd";
+import { FolderOutlined, RobotOutlined } from "@ant-design/icons";
+import { Navigate, Route, Routes, useMatch, useNavigate } from "react-router-dom";
 
-import Navbar from "./components/navbar";
-import HomeView from "./views/home/page";
-import ProfileView from "./views/home/profile";
+const Chat = lazy(() => import("./chat/Chat"));
+const Directory = lazy(() => import("./documents/Directory"));
+const colorScheme = window.matchMedia("(prefers-color-scheme: dark)");
 
-/**
- * Main application component that handles theme (light/dark mode) and routing.
- *
- * @component
- * @returns {JSX.Element} The main App component rendering the navigation and routes.
- */
-function App() {
-  // State to track the current theme (dark mode or light mode)
-  const [isDarkMode, setIsDarkMode] = useState(
-    () => window.matchMedia("(prefers-color-scheme: dark)").matches
-  );
+interface Site {
+  id: string;
+  name: string;
+}
+
+export default function App() {
+  const navigate = useNavigate();
+  const documents = useMatch("/documents");
+  const [dark, setDark] = useState(colorScheme.matches);
+  const [sites, setSites] = useState<Site[]>([]);
+  const [site, setSite] = useState("");
+  const [error, setError] = useState(false);
 
   useEffect(() => {
-    // Media query listener to detect system theme preference changes
-    const mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
-    const handleThemeChange = (event: any) => {
-      setIsDarkMode(event.matches);
-    };
+    const update = () => setDark(colorScheme.matches);
+    colorScheme.addEventListener("change", update);
+    return () => colorScheme.removeEventListener("change", update);
+  }, []);
 
-    // Listen for changes in system color scheme
-    mediaQuery.addEventListener("change", handleThemeChange);
-
-    // Clean up the event listener on component unmount
-    return () => {
-      mediaQuery.removeEventListener("change", handleThemeChange);
-    };
+  useEffect(() => {
+    const controller = new AbortController();
+    async function loadSites() {
+      try {
+        const response = await fetch("/api/sites", { signal: controller.signal });
+        if (!response.ok) throw new Error();
+        const sites: Site[] = await response.json();
+        if (!sites.length) throw new Error();
+        setSites(sites);
+        setSite(sites[0].id);
+      } catch {
+        if (!controller.signal.aborted) setError(true);
+      }
+    }
+    loadSites();
+    return () => controller.abort();
   }, []);
 
   return (
-    <ConfigProvider
-      theme={{
-        // Apply the dark or default theme based on the system preference
-        algorithm: isDarkMode ? theme.darkAlgorithm : theme.defaultAlgorithm,
-      }}
-    >
-      <div className="flex flex-col h-screen bg-white dark:bg-black">
-        {/* Navbar component for navigation */}
-        <Navbar />
-        
-        {/* Main content area, handling different views based on routes */}
-        <div className="flex-1 overflow-hidden">
-          <Routes>
-          <Route path="/" element={<Navigate to="/home/chat" replace />} />
-
-            {/* Route for HomeView */}
-            <Route element={<HomeView />} path="/home/*" />
-            
-            {/* Route for ProfileView */}
-            <Route element={<ProfileView />} path="profile" />
-          </Routes>
+    <ConfigProvider theme={{ algorithm: dark ? theme.darkAlgorithm : theme.defaultAlgorithm }}>
+      <main className="flex flex-col h-dvh bg-white dark:bg-black dark:text-white">
+        <header className="w-full max-w-5xl mx-auto px-4 py-5 flex flex-wrap items-center gap-3">
+          <h1 className="text-xl font-semibold tracking-wide mr-auto">LUCAS</h1>
+          <Segmented
+            size="large"
+            value={documents ? "documents" : "chat"}
+            options={[
+              { label: "Chat", value: "chat", icon: <RobotOutlined /> },
+              { label: "Documents", value: "documents", icon: <FolderOutlined /> },
+            ]}
+            onChange={(tab) => navigate(`/${tab}`)}
+          />
+          {site && (
+            <div className="flex items-center gap-2 w-full md:w-80">
+              <img
+                key={site}
+                src={`/sites/${encodeURIComponent(site)}.png`}
+                className="h-10 w-14 rounded bg-white object-contain p-1"
+                alt=""
+                onError={(event) => (event.currentTarget.hidden = true)}
+              />
+              <Select
+                aria-label="Site"
+                className="flex-1 min-w-0"
+                size="large"
+                showSearch
+                optionFilterProp="label"
+                value={site}
+                options={sites.map(({ id, name }) => ({ value: id, label: name }))}
+                onChange={setSite}
+              />
+            </div>
+          )}
+        </header>
+        {/* Changing site unmounts the active view and cancels its requests. */}
+        <div key={site} className="flex-1 overflow-hidden">
+          {error ? (
+            <Alert
+              type="error"
+              message="Unable to load sites."
+              action={<Button onClick={() => window.location.reload()}>Retry</Button>}
+            />
+          ) : site ? (
+            <Suspense fallback={<Spin fullscreen />}>
+              <Routes>
+                <Route path="/chat" element={<Chat site={site} />} />
+                <Route path="/documents" element={<Directory site={site} />} />
+                <Route path="*" element={<Navigate to="/chat" replace />} />
+              </Routes>
+            </Suspense>
+          ) : <Spin fullscreen />}
         </div>
-      </div>
+      </main>
     </ConfigProvider>
   );
 }
-
-export default App;

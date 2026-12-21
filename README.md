@@ -1,426 +1,178 @@
-# LUCAS - AI-Powered Document Intelligence Platform
+# LUCAS
 
-<div align="center">
+LUCAS answers questions using a team's documents. Select a site in **Documents**, upload a file, wait for **Ready**, then open **Chat**. LUCAS searches that site's documents and asks the model to cite source filenames as it streams the answer.
 
-**Enterprise-grade RAG (Retrieval-Augmented Generation) chatbot for intelligent document search and conversational AI**
+**Access model** — LUCAS is for one trusted organization. Nginx requires a login. Every authenticated user can read, upload, replace, and delete documents across all configured sites. The site selector scopes search and storage. Teams that need per-user permissions must add authorization before sharing this deployment.
 
-[![Python](https://img.shields.io/badge/Python-3.10+-blue.svg)](https://www.python.org/downloads/)
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.115.4-009688.svg)](https://fastapi.tiangolo.com/)
-[![React](https://img.shields.io/badge/React-18.3.1-61DAFB.svg)](https://reactjs.org/)
-[![TypeScript](https://img.shields.io/badge/TypeScript-4.9.5-3178C6.svg)](https://www.typescriptlang.org/)
-[![Docker](https://img.shields.io/badge/Docker-Ready-2496ED.svg)](https://www.docker.com/)
+[Architecture](#system-architecture) · [Hosting](#host-lucas) · [Development](#develop-locally) · [Tests](#run-the-tests) · [Operations](#scale-and-operate)
 
-</div>
+## System architecture
 
----
-
-## 📋 Table of Contents
-
-- [Overview](#-overview)
-- [Key Features](#-key-features)
-- [Architecture](#-architecture)
-- [Tech Stack](#-tech-stack)
-- [Project Structure](#-project-structure)
-- [Installation](#-installation)
-- [Configuration](#-configuration)
-- [Usage](#-usage)
-- [API Documentation](#-api-documentation)
-- [Contributing](#-contributing)
-
----
-
-## 🎯 Overview
-
-**LUCAS** is a production-ready, multi-tenant RAG-based chatbot system that enables organizations to interact with their documents using natural language. Built for a startup environment, it integrates seamlessly with **Azure Data Lake Storage** and leverages advanced AI models for semantic search and intelligent responses.
-
-### What Makes LUCAS Special?
-
-- **🧠 Advanced RAG Pipeline**: Combines vector search with re-ranking for highly accurate document retrieval
-- **☁️ Cloud-Native**: Built for Azure with Data Lake integration and scalable architecture
-- **🏢 Multi-Tenant**: Supports multiple organizations/sites with isolated data collections
-- **⚡ Real-Time Streaming**: Provides streaming chat responses for better UX
-- **🔒 Enterprise-Ready**: Includes file management, deduplication, and comprehensive logging
-
----
-
-## ✨ Key Features
-
-### 🤖 Intelligent Chatbot
-- Natural language queries across uploaded documents
-- Context-aware responses using GPT-4o-mini
-- Streaming responses for real-time interaction
-- Source attribution with file names and departments
-
-### 📁 Document Management
-- Upload/download/delete files via Azure Data Lake
-- MD5 hash-based deduplication
-- Support for multiple file formats (PDF, DOCX, etc.)
-- Batch file operations with ZIP download
-
-### 🔍 Advanced Search
-- **Vector Similarity Search**: Using pgvector with 30 nearest neighbors
-- **Semantic Embeddings**: Azure OpenAI embeddings (1536 dimensions)
-- **Re-ranking**: Cohere re-ranking for improved relevance
-- **Token-Aware Chunking**: 512 tokens with 72-token overlap
-
-### 🏗️ Production Features
-- Docker containerization with multi-stage builds
-- PostgreSQL with pgvector extension
-- Connection pooling and caching
-- Comprehensive error handling and logging
-- Multi-tenant data isolation
-
----
-
-## 🏛️ Architecture
-
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                         User Interface                          │
-│  ┌──────────────────┐              ┌──────────────────┐        │
-│  │  React Frontend  │              │ Streamlit UI     │        │
-│  │  (TypeScript)    │              │ (Python)         │        │
-│  └────────┬─────────┘              └────────┬─────────┘        │
-└───────────┼────────────────────────────────┼──────────────────┘
-            │                                 │
-            ▼                                 ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                      FastAPI Backend                            │
-│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐         │
-│  │   Routers    │  │   Modules    │  │ Dependencies │         │
-│  └──────────────┘  └──────────────┘  └──────────────┘         │
-└───────────┬─────────────────────────────────┬──────────────────┘
-            │                                  │
-            ▼                                  ▼
-┌──────────────────────┐          ┌──────────────────────┐
-│   Azure Data Lake    │          │  PostgreSQL + Vector │
-│   (File Storage)     │          │  (pgvector)          │
-└──────────────────────┘          └──────────────────────┘
-            │                                  │
-            └──────────────┬───────────────────┘
-                           ▼
-                  ┌─────────────────┐
-                  │  AI Services    │
-                  │  • OpenAI GPT   │
-                  │  • Embeddings   │
-                  │  • LlamaParse   │
-                  │  • Cohere       │
-                  └─────────────────┘
+```mermaid
+flowchart LR
+    Browser["Browser · React"] -->|HTTPS| Ingress["TLS ingress"]
+    Ingress --> Web["Nginx · login and static files"]
+    Web -->|"/api/*"| API["FastAPI replicas"]
+    API -->|metadata and search| DB[("PostgreSQL + pgvector")]
+    API -->|upload and download| Storage["Azure Data Lake"]
+    Worker["Worker replicas"] -->|claim jobs and publish chunks| DB
+    Worker -->|read and delete objects| Storage
+    Worker -->|parse files| Parser["LlamaCloud"]
+    Worker -->|embed chunks| Embeddings["Azure OpenAI"]
+    API -->|embed question| Embeddings
+    API -. optional reranking .-> Cohere
+    API -->|question and excerpts| Chat["OpenAI"]
 ```
 
-### Data Flow
+Compose runs three services. The **web** container serves the compiled React app and proxies API requests without buffering answers. The **API** handles short database operations, file transfers, and streamed chat. The **worker** handles parsing, embedding, and storage cleanup. API and worker use the same Python image with different entry points. Slow indexing jobs can run independently of interactive requests, and each service can scale separately.
 
-1. **Document Upload** → Azure Data Lake → LlamaParse → Text Chunking → Embeddings → Vector DB
-2. **User Query** → Embedding → Vector Search (k=30) → Cohere Re-ranking → Context Assembly → GPT Response
+PostgreSQL and Azure storage hold all durable application data. PostgreSQL doubles as the job queue so publishing a file and queuing its indexing work can commit together. Adding another API or worker replica requires no shared application filesystem. The [schema](backend/schema.sql) has three tables.
 
----
+| Table | What it stores | Why |
+| --- | --- | --- |
+| `documents` | One row per site and filename, including the Azure path, content hash, status, retry count, and lease | Listing a page reads one database index. The worker claims work directly from these rows. |
+| `document_chunks` | Ordered passages and 1,536-dimensional vectors keyed by site, filename, and position | A foreign key removes a document's passages when the document is deleted or replaced. |
+| `storage_cleanup` | Object paths due for deletion and their next attempt time | Azure operations can fail independently of a database transaction. The worker can retry them safely. |
 
-## 🛠️ Tech Stack
+### From upload to answer
 
-### Backend
-| Technology | Purpose | Version |
-|------------|---------|---------|
-| **FastAPI** | REST API framework | 0.115.4 |
-| **Python** | Core language | 3.10+ |
-| **PostgreSQL** | Primary database | Latest |
-| **pgvector** | Vector similarity search | 0.2.5 |
-| **LangChain** | AI orchestration | 0.2.15 |
-| **LlamaParse** | Document parsing | 0.5.1 |
-| **Azure SDK** | Cloud integration | Latest |
+1. **Upload.** The API validates the batch, hashes each file, reserves a random Azure path, and writes the bytes. Each file is published in its own transaction. Identical content under the same site and filename reuses its current job or index. Uploading different content replaces that file and removes the old passages immediately.
+2. **Index.** A worker claims one due row with `FOR UPDATE SKIP LOCKED`. It releases the database connection while it reads the object, parses it, and requests embeddings. UTF-8 text and Markdown are read locally. Other supported formats go to LlamaCloud. The worker splits pages into 512-token passages with 72 tokens of overlap and embeds batches of up to 64.
+3. **Publish.** A worker can publish only while it owns the current 15-minute lease. All chunks and the **Ready** status commit together. An expired, replaced, or deleted job cannot publish stale results. Transient failures retry after 15 and 30 seconds, with three attempts total. Unsupported or empty documents fail immediately. Re-upload a failed file to retry after correcting the cause.
+4. **Ask.** The API embeds the question and searches the selected site's passages by cosine distance. It uses up to 15 passages. With Cohere enabled, the API reranks 30 candidates and falls back to vector order on error. OpenAI receives the question and excerpts. The browser renders the reply as Markdown from server-sent events. Chat history lives in the current view. Each request sends just the new question.
+5. **Delete.** The document and its passages disappear from PostgreSQL together. Azure deletion waits one hour so already-started downloads can finish. Unpublished upload reservations become eligible after two hours. Interrupted cleanup can retry after five minutes.
 
-### Frontend
-| Technology | Purpose | Version |
-|------------|---------|---------|
-| **React** | UI framework | 18.3.1 |
-| **TypeScript** | Type safety | 4.9.5 |
-| **Ant Design** | Component library | 5.21.2 |
-| **TailwindCSS** | Styling | 3.4.13 |
-| **Streamlit** | Alternative UI | Latest |
+**Data handling** — Review provider access before uploading sensitive material. Azure stores files and receives text for embeddings. LlamaCloud receives files that require remote parsing. OpenAI and optional Cohere receive questions and retrieved text. PostgreSQL stores readable passages alongside the vectors. Upload through LUCAS. Copying a file directly into Azure creates no directory entry or indexing job.
 
-### AI/ML
-| Service | Purpose |
-|---------|---------|
-| **Azure OpenAI** | Embeddings & Chat completions |
-| **GPT-4o-mini** | Language model |
-| **Cohere** | Document re-ranking |
-| **Sentence Transformers** | Token splitting |
+## Repository map
 
-### DevOps
-- **Docker** - Containerization
-- **Docker Compose** - Multi-container orchestration
-- **Poetry** - Python dependency management
-- **Git** - Version control
+| Path | Responsibility |
+| --- | --- |
+| [compose.yaml](compose.yaml), [.env.example](.env.example) | Configure services, credentials, limits, or health checks. |
+| [backend/schema.sql](backend/schema.sql) | Initialize an empty PostgreSQL database. |
+| [backend/app/config.py](backend/app/config.py) | Edit sites and input limits. Site IDs are persistent keys. Change the label to rename a site. |
+| [backend/app/main.py](backend/app/main.py), [routers/](backend/app/routers/) | Change application startup, validation, chat streaming, or file endpoints. |
+| [documents.py](backend/app/documents.py), [database.py](backend/app/database.py) | Change SQL, job state transitions, search, or connection pooling. |
+| [worker.py](backend/app/worker.py), [ingestion.py](backend/app/ingestion.py) | Change worker scheduling, parsing, chunking, or cleanup. |
+| [storage.py](backend/app/storage.py), [ai.py](backend/app/ai.py) | Change provider clients or embedding validation. |
+| [frontend/src/App.tsx](frontend/src/App.tsx) | Change navigation and site selection. Site logos live in `frontend/public/sites/<site_id>.png`. |
+| [chat/](frontend/src/chat/), [documents/](frontend/src/documents/) | Change a screen, its API calls, or its tests. |
+| [frontend/nginx.conf](frontend/nginx.conf) | Change gateway authentication, proxy settings, or asset caching. |
 
----
+## Host LUCAS
 
-## 📂 Project Structure
+You need Docker Compose, `psql`, `htpasswd`, an empty PostgreSQL database with pgvector available, and an Azure Data Lake Storage Gen2 filesystem. Provision the database and filesystem outside the application containers. The Azure identity needs read, write, and delete access.
 
-```
-LUCAS/
-├── backend/                    # FastAPI backend
-│   ├── app/
-│   │   ├── core/              # Core configurations
-│   │   ├── routers/           # API endpoints
-│   │   ├── modules/           # Business logic
-│   │   │   ├── adls.py        # Azure Data Lake operations
-│   │   │   ├── ragPreProcess.py    # Document processing pipeline
-│   │   │   ├── ragRetrivalProcess.py  # Query & retrieval
-│   │   │   ├── openai.py      # OpenAI integration
-│   │   │   └── db/            # Database operations
-│   │   └── main.py            # Application entry point
-│   ├── pyproject.toml         # Poetry dependencies
-│   └── Dockerfile
-│
-├── frontend/                   # React frontend
-│   ├── src/
-│   │   ├── components/        # Reusable UI components
-│   │   ├── views/             # Page views
-│   │   ├── controllers/       # Business logic
-│   │   └── App.tsx            # Main app component
-│   └── package.json
-│
-├── app_pages/                 # Streamlit pages
-│   ├── chat.py               # Chat interface
-│   └── files.py              # File management UI
-│
-├── config/                    # Configuration files
-│   └── tenant_site_mapping.py
-│
-├── buildout/                  # Docker configurations
-│   └── docker/
-│       └── development/
-│           ├── Dockerfile
-│           └── docker-compose.yml
-│
-├── main.py                    # Streamlit entry point
-├── Requirements.txt           # Python dependencies
-└── README.md
+### 1. Create the database tables once
+
+Run the SQL as the database owner from the repository root. Set `DB_OWNER_URL` in your shell to the connection URL for the empty database. The application's runtime account needs only data access.
+
+```sh
+psql "$DB_OWNER_URL" -X --set ON_ERROR_STOP=1 --single-transaction --file backend/schema.sql
 ```
 
----
-
-## 🚀 Installation
-
-### Prerequisites
-
-- **Docker** & Docker Compose
-- **Python 3.10+**
-- **Node.js 16+** (for frontend development)
-- **PostgreSQL 14+** with pgvector extension
-- **Azure Account** (for Data Lake access)
-- **OpenAI API Key**
-- **Cohere API Key**
-
-### Option 1: Docker (Recommended)
-
-```bash
-# 1. Clone the repository
-git clone <repository-url>
-cd LUCAS
-
-# 2. Create environment file
-cp template.env .env
-# Edit .env with your credentials
-
-# 3. Build and run with Docker
-docker compose -f buildout/docker/development/docker-compose.yml build --no-cache
-docker compose -f buildout/docker/development/docker-compose.yml up -d
-
-# 4. Access the application
-# Streamlit UI: http://localhost:8501
-```
-
-### Option 2: Local Development
-
-#### Backend Setup
-
-```bash
-cd backend
-
-# Create virtual environment
-python -m venv .venv
-.\.venv\Scripts\Activate  # Windows
-source .venv/bin/activate  # Linux/Mac
-
-# Install dependencies
-pip install poetry
-poetry install
-
-# Run backend
-uvicorn app.main:app --reload
-# API: http://localhost:8000
-```
-
-#### Frontend Setup
-
-```bash
-cd frontend
-
-# Install dependencies
-npm install
-
-# Run development server
-npm start
-# UI: http://localhost:3000
-```
-
-#### Streamlit Setup
-
-```bash
-# From project root
-python -m venv .venv
-.\.venv\Scripts\Activate
-
-# Install dependencies
-pip install -r Requirements.txt
-
-# Run Streamlit
-streamlit run main.py
-# UI: http://localhost:8501
-```
-
----
-
-## ⚙️ Configuration
-
-### Environment Variables
-
-Create a `.env` file in the project root:
-
-```env
-# Azure Data Lake Configuration
-AZURE_ADLS_STORAGE_URL=https://<account>.dfs.core.windows.net
-AZURE_ADLS_CLIENT_SECRET=<your-client-secret>
-AZURE_ADLS_TENANT_ID=<your-tenant-id>
-AZURE_ADLS_CLIENT_ID=<your-client-id>
-
-# Database Configuration
-HOST=<postgres-host>
-PORT=5432
-DBNAME=<database-name>
-USERNAME=<db-username>
-PASSWORD=<db-password>
-
-# API Keys
-OPENAI_API_KEY=<your-openai-key>
-LLAMA_CLOUD_API_KEY=<your-llama-key>
-
-# Tenant Configuration
-TENANT_ID=<your-tenant-id>
-```
-
-### Database Setup
+If using a separate runtime role, replace `lucas_runtime` below with its name and run these grants as the owner.
 
 ```sql
--- Install pgvector extension
-CREATE EXTENSION IF NOT EXISTS vector;
-
--- Database will auto-create collections per tenant
+GRANT USAGE ON SCHEMA public TO lucas_runtime;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.documents, public.storage_cleanup TO lucas_runtime;
+GRANT SELECT, INSERT ON public.document_chunks TO lucas_runtime;
 ```
 
----
+### 2. Configure the services
 
-## 💻 Usage
-
-### Streamlit Interface
-
-1. **Select Site**: Choose your organization/site from the sidebar
-2. **Upload Documents**: Navigate to "Directory Control" and upload files
-3. **Chat**: Switch to "Chatbot Interface" and ask questions about your documents
-
-### API Endpoints
-
-```bash
-# Health check
-GET http://localhost:8000/health
-
-# Upload file
-POST http://localhost:8000/api/upload
-Content-Type: multipart/form-data
-
-# Query chatbot
-POST http://localhost:8000/api/chat
-{
-  "query": "What is the project timeline?",
-  "site_id": "site-123",
-  "tenant_id": "tenant-456"
-}
-
-# List files
-GET http://localhost:8000/api/files?site_id=site-123
+```sh
+cp .env.example .env
+chmod 0600 .env
+htpasswd -cB .htpasswd yourname
+chmod 0644 .htpasswd
 ```
 
----
+Edit `.env` using fresh credentials. Keep the directory restricted to operators. Nginx needs read access to the mounted password file. To add another user, run `htpasswd -B .htpasswd anothername` without the file creation flag.
 
-## 📚 API Documentation
+| Setting | Value |
+| --- | --- |
+| `DATABASE_URL` | Runtime connection URL for the initialized database. |
+| `AZURE_ADLS_STORAGE_URL`, `AZURE_ADLS_CONTAINER` | Azure DFS endpoint and filesystem name. Leave the three service principal values blank for Azure identity, or supply all three. |
+| `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_EMBEDDING_DEPLOYMENT` | Azure OpenAI embedding deployment returning 1,536 dimensions. Use the same model for indexing and querying. |
+| `OPENAI_API_KEY`, `OPENAI_CHAT_MODEL` | Chat provider credentials and model. |
+| `LLAMA_CLOUD_API_KEY` | Required by the worker for document parsing. |
+| `COHERE_API_KEY` | Optional reranking. Leave blank for vector search alone. |
 
-Once the backend is running, visit:
+### 3. Start and verify
 
-- **Swagger UI**: http://localhost:8000/docs
-- **ReDoc**: http://localhost:8000/redoc
-
----
-
-## 🔬 Technical Highlights
-
-### RAG Pipeline Implementation
-
-```python
-# Document Processing (ragPreProcess.py)
-1. Upload → LlamaParse (Markdown extraction)
-2. Text Splitting → SentenceTransformers (512 tokens, 72 overlap)
-3. Embedding → Azure OpenAI (1536-dim vectors)
-4. Storage → PostgreSQL with pgvector
-
-# Query Processing (ragRetrivalProcess.py)
-1. Query → Embedding
-2. Vector Search → Top 30 similar chunks
-3. Re-ranking → Cohere (relevance scoring)
-4. Context Assembly → File names + content
-5. Response → GPT-4o-mini with streaming
+```sh
+docker compose up --build --wait
+docker compose ps
 ```
 
-### Key Optimizations
+Sign in at [127.0.0.1:8080](http://127.0.0.1:8080). Upload a small PDF with a distinctive phrase. Confirm it reaches **Ready**, ask about it, download the ZIP, then delete the file. This checks the cloud connections that health probes deliberately skip.
 
-- **Vector Store Caching**: Reuses connections per collection
-- **Connection Pooling**: psycopg_pool for database efficiency
-- **Async Operations**: FastAPI async endpoints
-- **Chunking Strategy**: Optimized for semantic coherence
-- **Multi-stage Docker**: Reduces image size by 60%
+For remote access, terminate HTTPS in front of the web service and preserve the original Host header. Disable proxy buffering for chat and allow at least 155 seconds for upstream reads. Only expose the web service. The API trusts the gateway. Keep database backups and Azure retention enabled.
 
----
+## Develop locally
 
+Use Python 3.12 or 3.13 with Poetry and Node.js 22.12+ with npm. Use the same root `.env` and initialized database described above. Run each process in a separate terminal.
 
+```sh
+# Terminal 1
+cd backend
+poetry sync
+poetry run uvicorn app.main:app --reload --no-access-log
 
-## 🤝 Contributing
+# Terminal 2
+cd backend
+poetry run python -m app.worker
 
-This project was developed as part of a startup internship. For inquiries or collaboration:
+# Terminal 3
+cd frontend
+npm ci
+npm run dev
+```
 
-1. Fork the repository
-2. Create a feature branch (`git checkout -b feature/AmazingFeature`)
-3. Commit changes (`git commit -m 'Add AmazingFeature'`)
-4. Push to branch (`git push origin feature/AmazingFeature`)
-5. Open a Pull Request
+Open [localhost:5173](http://localhost:5173). Vite proxies `/api` to the local API on port 8000. Keep development servers local since this path bypasses gateway authentication. The [interactive API reference](http://127.0.0.1:8000/api/docs) is also available at `/api/docs` through the deployed gateway.
 
----
+| HTTP endpoint | Request |
+| --- | --- |
+| `GET /api/sites` | Lists configured site IDs and labels. |
+| `GET /api/sites/{site_id}/files` | Supply `limit` from 1 to 100 and use the last displayed name as `after` for the next page. |
+| `POST /api/sites/{site_id}/files/upload` | Multipart form with one or more `uploaded_files` fields. HTTP 202 means accepted for indexing. |
+| `POST /api/sites/{site_id}/files/download` | Send `{"selected_files":["menu.pdf"]}` to receive a ZIP. |
+| `POST /api/sites/{site_id}/files/delete` | Send `{"selected_files":["menu.pdf"]}` to remove the selection from the directory and search. |
+| `POST /api/sites/{site_id}/chat` | Send `{"message":"When does lunch service start?"}`. The answer streams as events ending with `[DONE]` on success. |
 
-## 👨‍💻 Author
+## Run the tests
 
-**Ahnaf**
-- Role: Software Engineering Intern
----
+The backend test stack loads the same schema into an isolated, temporary pgvector database. Cloud calls are simulated. No credentials or running application are needed.
 
-## 🙏 Acknowledgments
+```sh
+docker compose -f backend/compose.test.yaml up --build --exit-code-from tests
+docker compose -f backend/compose.test.yaml down
+cd frontend
+npm ci
+npm test
+npm run build
+```
 
-- Built during internship at NEZXAP
-- Leverages OpenAI, Azure, and LangChain technologies
-- Special thanks to the team for guidance and support
+## Scale and operate
 
----
+```sh
+docker compose up -d --scale api=2 --scale worker=2
+docker compose logs -f api worker
+```
 
-<div align="center">
+- **API capacity** — Nginx discovers API replicas through Docker DNS. Each replica defaults to 16 simultaneous chats and four file transfers. Overload returns HTTP 429 with `Retry-After`. Increase replicas when requests queue and provider quotas allow.
+- **Worker capacity** — Each worker processes one file at a time. Add workers when due jobs accumulate. A processing row whose lease has expired can be reclaimed by the next worker.
+- **Database capacity** — Reserve up to `(API replicas + worker replicas) × DB_POOL_SIZE` connections plus administrative headroom. The example above allows 20 application connections at the default pool size of five. Exact vector search cost grows with the largest site's chunk count. Measure query latency before choosing an approximate index.
+- **Storage limits** — Uploads accept up to 20 files, 32 MiB per file and 64 MiB total. ZIP downloads accept 20 files and 256 MiB total. Budget temporary disk space on both the gateway and API hosts. Indexing caps each document at 500 chunks and each parsed page at one million characters.
+- **Health checks** — `/health/live` checks Nginx. `/api/health/live` checks FastAPI. `/api/health/ready` checks database connectivity and the three tables. Worker health requires a successful queue poll within 16 minutes. Investigate unhealthy containers and repeated failures in the logs.
 
-**⭐ Star this repository if you find it helpful!**
+Check the queue in PostgreSQL. A past `next_due_or_expiry` indicates work available to a worker.
 
-
-</div>
+```sql
+SELECT state, count(*) AS files, min(uploaded_at) AS oldest_upload,
+       min(run_at) FILTER (WHERE state <> 'failed') AS next_due_or_expiry
+FROM public.documents
+WHERE state IN ('pending', 'processing', 'failed')
+GROUP BY state;
+```

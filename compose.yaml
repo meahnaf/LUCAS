@@ -1,0 +1,77 @@
+x-backend: &backend
+  image: lucas-backend:local
+  build: ./backend
+  logging:
+    driver: local
+
+x-storage-and-embeddings: &storage-and-embeddings
+  DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env}
+  DB_POOL_SIZE: ${DB_POOL_SIZE:-5}
+  AZURE_ADLS_STORAGE_URL: ${AZURE_ADLS_STORAGE_URL:-}
+  AZURE_ADLS_CONTAINER: ${AZURE_ADLS_CONTAINER:-ragdocs}
+  AZURE_ADLS_TENANT_ID: ${AZURE_ADLS_TENANT_ID:-}
+  AZURE_ADLS_CLIENT_ID: ${AZURE_ADLS_CLIENT_ID:-}
+  AZURE_ADLS_CLIENT_SECRET: ${AZURE_ADLS_CLIENT_SECRET:-}
+  AZURE_OPENAI_ENDPOINT: ${AZURE_OPENAI_ENDPOINT:-}
+  AZURE_OPENAI_API_KEY: ${AZURE_OPENAI_API_KEY:-}
+  AZURE_OPENAI_API_VERSION: ${AZURE_OPENAI_API_VERSION:-2024-10-21}
+  AZURE_OPENAI_EMBEDDING_DEPLOYMENT: ${AZURE_OPENAI_EMBEDDING_DEPLOYMENT:-}
+
+services:
+  api:
+    <<: *backend
+    environment:
+      <<: *storage-and-embeddings
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_CHAT_MODEL: ${OPENAI_CHAT_MODEL:-gpt-4o-mini}
+      COHERE_API_KEY: ${COHERE_API_KEY:-}
+      CHAT_CONCURRENCY: ${CHAT_CONCURRENCY:-16}
+      FILE_CONCURRENCY: ${FILE_CONCURRENCY:-4}
+    restart: unless-stopped
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health/ready', timeout=5)"]
+      interval: 15s
+      timeout: 6s
+      retries: 3
+      start_period: 15s
+
+  worker:
+    <<: *backend
+    environment:
+      <<: *storage-and-embeddings
+      LLAMA_CLOUD_API_KEY: ${LLAMA_CLOUD_API_KEY:-}
+      WORKER_HEALTH_FILE: /tmp/lucas-worker
+    restart: unless-stopped
+    command: ["python", "-m", "app.worker"]
+    stop_grace_period: 60s
+    healthcheck:
+      # A long indexing attempt may occupy the entire 15-minute lease.
+      test: ["CMD", "python", "-c", "import os, time, sys; sys.exit(time.time() - os.path.getmtime(os.environ['WORKER_HEALTH_FILE']) > 960)"]
+      interval: 30s
+      timeout: 5s
+      retries: 2
+      start_period: 40s
+
+  web:
+    build: ./frontend
+    logging:
+      driver: local
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "${LUCAS_BIND_ADDRESS:-127.0.0.1}:${LUCAS_PORT:-8080}:80"
+    secrets:
+      - lucas_htpasswd
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/health/live"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+secrets:
+  lucas_htpasswd:
+    file: ./.htpasswd

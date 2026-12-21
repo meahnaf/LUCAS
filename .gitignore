@@ -1,5 +1,27 @@
+# Local credentials
+.env
+.env.*
+!.env.example
+.htpasswd
 
-*.pyc
-__pycache__
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
+.coverage
 
-app.log
+# Web builds and dependencies
+node_modules/
+dist/
+build/
+coverage/
+*.tsbuildinfo
+
+# Local tooling
+.vscode/
+.idea/
+*.log
+.DS_Store

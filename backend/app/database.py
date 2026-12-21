@@ -1,16 +1,34 @@
-from sqlalchemy import create_engine
-from sqlalchemy.ext.declarative import as_declarative, declared_attr
-from sqlalchemy.orm import sessionmaker
+from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
 
-from app.core.config import settings
-
-engine = create_engine(settings.DATABASE_URI, pool_pre_ping=True)
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+from .config import positive_int, required
 
 
-@as_declarative()
-class Base:
+def open_pool() -> ConnectionPool:
+    pool = ConnectionPool(
+        required("DATABASE_URL"),
+        min_size=0,
+        max_size=positive_int("DB_POOL_SIZE", 5),
+        timeout=3,
+        max_waiting=32,
+        check=ConnectionPool.check_connection,
+        kwargs={
+            "row_factory": dict_row,
+            "connect_timeout": 5,
+            "options": "-c statement_timeout=15000 -c lock_timeout=5000",
+        },
+        open=False,
+    )
+    pool.open()
+    return pool
 
-    @declared_attr
-    def __tablename__(cls) -> str:
-        return cls.__name__.lower()
+
+def database_ready(pool: ConnectionPool) -> bool:
+    with pool.connection() as conn:
+        return conn.execute(
+            """
+            SELECT to_regclass('public.documents') IS NOT NULL
+                AND to_regclass('public.document_chunks') IS NOT NULL
+                AND to_regclass('public.storage_cleanup') IS NOT NULL AS ready
+            """
+        ).fetchone()["ready"]

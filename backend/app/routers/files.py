@@ -1,117 +1,170 @@
-from fastapi import APIRouter, Body, File, HTTPException, UploadFile
-from typing import List
-from datetime import datetime
+import hashlib
 import logging
+import zipfile
+from tempfile import TemporaryFile
+from typing import Annotated
+from uuid import uuid4
 
-from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
-from ..modules.constant import default_tenant_name
-from ..modules.adls import delete_files, list_files_in_directory, download_files_as_zip, upload_file
+from azure.core.exceptions import AzureError, ResourceNotFoundError
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+from starlette.datastructures import UploadFile
 
-router = APIRouter()
+from ..config import MAX_DOWNLOAD_SIZE, MAX_FILE_SIZE, MAX_FILES, MAX_UPLOAD_SIZE
+from ..documents import (
+    delete_documents,
+    download_paths,
+    list_documents,
+    publish_upload,
+    reserve_upload,
+)
+from .common import ManagedStream, SiteID, capacity
 
-@router.get("/directories/{site_id}/files", tags=["directories"], response_model=List[dict])
-def get_files_in_directory(site_id: str):
-    """
-    API endpoint to fetch files in a specific directory.
+logger = logging.getLogger(__name__)
+router = APIRouter(prefix="/files", tags=["files"])
+FileName = Annotated[str, Field(min_length=1, max_length=255)]
+BLOCK_SIZE = 1024 * 1024
+file_slot = capacity("file_slots", "File transfers are busy. Try again shortly.")
 
-    Args:
-        site_id (str): The ID of the site, mapping to the directory name.
 
-    Returns:
-        List[dict]: A list of files with metadata (name, size, last_modified).
-    """
+class FileSelection(BaseModel):
+    selected_files: list[FileName] = Field(min_length=1, max_length=MAX_FILES)
+
+
+def validate_name(name: str) -> str:
+    if (
+        not name
+        or name in (".", "..")
+        or len(name.encode()) > 255
+        or "/" in name
+        or "\\" in name
+        or any(ord(char) < 32 or ord(char) == 127 for char in name)
+    ):
+        raise HTTPException(400, "Invalid file name")
+    return name
+
+
+def selected_names(selection: FileSelection) -> list[str]:
+    return list(dict.fromkeys(validate_name(name) for name in selection.selected_files))
+
+
+@router.get("")
+def get_files(
+    site: SiteID,
+    request: Request,
+    after: Annotated[str, Query(max_length=255, pattern=r"^[^\x00]*$")] = "",
+    limit: Annotated[int, Query(ge=1, le=100)] = 25,
+):
+    """Pass the last name as `after` for the next page."""
+    state = request.app.state
+    return list_documents(state.pool, site, after, limit)
+
+
+def archive_files(storage, paths, output) -> int:
+    total = 0
     try:
-        # Construct the full directory path
-        directory_name = f"{default_tenant_name}/{site_id}"  
-        files = list_files_in_directory(directory_name)
-        return [
-            {
-                "name": file["name"],
-                "size": file["size"],
-                "last_modified": file["last_modified"].strftime("%Y-%m-%d %H:%M:%S") if isinstance(file["last_modified"], datetime) else file["last_modified"],
-            }
-            for file in files
-        ]
-    except Exception as e:
-        logging.error(f"Error fetching files for site ID '{site_id}': {e}")
-        raise HTTPException(status_code=500, detail="Failed to retrieve files.")
+        with zipfile.ZipFile(output, mode="w") as archive:
+            for name, path in paths:
+                if path is None:
+                    raise HTTPException(404, "A selected file was not found")
+                client = storage.get_file_client(path)
+                if total + client.get_file_properties().size > MAX_DOWNLOAD_SIZE:
+                    raise HTTPException(413, "Selected files exceed the download limit")
+                with archive.open(name, "w") as entry:
+                    for chunk in client.download_file().chunks():
+                        total += len(chunk)
+                        if total > MAX_DOWNLOAD_SIZE:
+                            raise HTTPException(413, "Selected files exceed the download limit")
+                        entry.write(chunk)
+    except ResourceNotFoundError as exc:
+        if exc.error_code not in ("PathNotFound", "BlobNotFound"):
+            raise
+        raise HTTPException(404, "A selected file was not found") from exc
+    size = output.tell()
+    output.seek(0)
+    return size
 
 
-class FileRequestBody(BaseModel):
-    selected_files: List[str]
-
-@router.post("/directories/{site_id}/download", tags=["directories"])
-def download_files(site_id: str, request_body: FileRequestBody):
-    """
-    API endpoint to download selected files from a directory as a zip file.
-    """
-    try:
-        # Log incoming data
-        logging.info(f"Received request to download files for site_id: {site_id}")
-        logging.info(f"Selected files: {request_body.selected_files}")
-
-        # Construct the directory path
-        directory_name = f"{default_tenant_name}/{site_id}"
-
-        # Call the function to get the zip buffer
-        zip_buffer = download_files_as_zip(request_body.selected_files, directory_name)
-
-        # Return the zip file as a streaming response
-        return StreamingResponse(zip_buffer, media_type="application/zip", headers={"Content-Disposition": "attachment; filename=files.zip"})
-    except Exception as e:
-        logging.error(f"Error while downloading files as zip for site ID '{site_id}': {e}")
-        raise HTTPException(status_code=500, detail="Failed to download files as zip.")
+def temporary_archive():
+    # Also closes on disconnect before the first response chunk is requested.
+    with TemporaryFile() as archive:
+        yield archive
 
 
+@router.post("/download", dependencies=[file_slot])
+def download_files(
+    site: SiteID,
+    selection: FileSelection,
+    request: Request,
+    archive=Depends(temporary_archive, scope="request"),
+):
+    paths = download_paths(request.app.state.pool, site, selected_names(selection))
+    size = archive_files(request.app.state.storage, paths, archive)
 
-@router.post("/directories/{site_id}/upload", tags=["directories"])
-async def upload_files(site_id: str, uploaded_files: List[UploadFile] = File(...)):
-    """
-    API endpoint to upload files to a specific directory.
-    Args:
-        site_id (str): The ID of the site, mapping to the directory name.
-        uploaded_files (List[UploadFile]): List of uploaded files.
-    Returns:
-        dict: Success message
-    """
-    try:
-        directory_name = f"{default_tenant_name}/{site_id}"
-        processed_files = []
-        
-        # Process each uploaded file
-        for uploaded_file in uploaded_files:
-            if not uploaded_file.filename:  # Add validation for filename
-                raise ValueError("File must have a filename")
-                
-            logging.info(f"Uploading file: {uploaded_file.filename}")  # Better logging
-            
-            # Save the file and get the result
-            result = await upload_file(uploaded_file, directory_name, site_id)
-            processed_files.append(result)
-            
-        return {
-            "message": f"{len(processed_files)} files uploaded successfully.",
-            "uploaded_files": processed_files
-        }
-        
-    except ValueError as ve:
-        logging.error(f"Validation error during file upload: {str(ve)}")
-        raise HTTPException(status_code=400, detail=str(ve))
-    except Exception as e:
-        logging.error(f"Error while uploading files: {str(e)}", exc_info=True)
-        raise HTTPException(status_code=500, detail="Failed to upload files")
-    
+    async def stream_archive():
+        while chunk := await run_in_threadpool(archive.read, BLOCK_SIZE):
+            yield chunk
 
-class DeleteRequest(BaseModel):
-    selected_files: list[str]
-    directory_name: str
-    
-@router.post("/directories/{site_id}/delete")
-async def delete_files_route(site_id: str, delete_request: DeleteRequest):
-    
-    try:
-        delete_files(delete_request.selected_files[0], delete_request.directory_name)
-        return {"status": "success", "message": "Files deleted successfully"}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to delete files: {e}")
+    return ManagedStream(
+        stream_archive(),
+        media_type="application/zip",
+        headers={"Content-Disposition": 'attachment; filename="files.zip"', "Content-Length": str(size)},
+    )
+
+
+def store_upload(pool, storage, site: str, uploaded: UploadFile) -> dict:
+    digest = hashlib.sha256()
+    while chunk := uploaded.file.read(BLOCK_SIZE):
+        digest.update(chunk)
+    content_hash = digest.hexdigest()
+    object_path = uuid4().hex
+    state = reserve_upload(pool, site, uploaded.filename, content_hash, object_path)
+    if state is None:
+        uploaded.file.seek(0)
+        storage.get_file_client(object_path).upload_data(
+            uploaded.file, length=uploaded.size, overwrite=False, chunk_size=4 * BLOCK_SIZE
+        )
+        state = publish_upload(pool, site, uploaded.filename, object_path, content_hash, uploaded.size)
+    return {"filename": uploaded.filename, "status": "uploaded", "index_status": state}
+
+
+@router.post("/upload", status_code=202, dependencies=[file_slot])
+async def upload_files(site: SiteID, request: Request):
+    async with request.form(max_files=MAX_FILES, max_fields=0) as form:
+        uploaded_files = form.getlist("uploaded_files")
+        if not uploaded_files or len(uploaded_files) != len(form.multi_items()):
+            raise HTTPException(400, "Send files under uploaded_files")
+        names = set()
+        for uploaded in uploaded_files:
+            if not isinstance(uploaded, UploadFile) or not uploaded.filename or not uploaded.size:
+                raise HTTPException(400, "All uploaded files must have a name and content")
+            validate_name(uploaded.filename)
+            if uploaded.filename in names:
+                raise HTTPException(400, "Each file in an upload must have a different name")
+            names.add(uploaded.filename)
+            if uploaded.size > MAX_FILE_SIZE:
+                raise HTTPException(413, "Each file must be at most 32 MiB")
+        if sum(uploaded.size for uploaded in uploaded_files) > MAX_UPLOAD_SIZE:
+            raise HTTPException(413, "Total upload size must be at most 64 MiB")
+
+        result = []
+        for uploaded in uploaded_files:
+            result.append(
+                await run_in_threadpool(
+                    store_upload, request.app.state.pool, request.app.state.storage, site, uploaded
+                )
+            )
+        return {"message": f"{len(result)} files accepted for indexing.", "uploaded_files": result}
+
+
+@router.post("/delete")
+def delete_files(site: SiteID, selection: FileSelection, request: Request):
+    delete_documents(request.app.state.pool, site, selected_names(selection))
+    return {"status": "success", "message": "Files deleted successfully"}
+
+
+async def storage_error(_request: Request, exc: AzureError):
+    logger.warning("Document storage request failed (%s)", type(exc).__name__)
+    return JSONResponse({"detail": "Document storage is temporarily unavailable"}, status_code=503)
